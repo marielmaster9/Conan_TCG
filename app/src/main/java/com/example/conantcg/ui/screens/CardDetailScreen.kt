@@ -71,6 +71,7 @@ import com.example.conantcg.data.model.WebCard
 import com.example.conantcg.ui.viewmodel.CardViewModel
 import com.example.conantcg.utils.ConanTheme
 import com.example.conantcg.utils.GoogleTranslator
+import com.example.conantcg.utils.OfflineTranslationStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -211,15 +212,16 @@ fun SingleCardDetailView(
 
     var currentLanguage by remember(card.cardNum) { mutableStateOf("JP") }
 
-    var nameTh by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var typeTh by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var colorTh by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var featureTh by remember(card.cardNum) { mutableStateOf<String?>(null) }
+    // Reset display values if the printed card or its Japanese source changes.
+    var nameTh by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var typeTh by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var colorTh by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var featureTh by remember(card.cardNum, card.feature, card.cut_in, card.hirameki, card.henso) { mutableStateOf<String?>(null) }
 
-    var nameEn by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var typeEn by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var colorEn by remember(card.cardNum) { mutableStateOf<String?>(null) }
-    var featureEn by remember(card.cardNum) { mutableStateOf<String?>(null) }
+    var nameEn by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var typeEn by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var colorEn by remember(card.cardNum, card.name, card.type, card.color) { mutableStateOf<String?>(null) }
+    var featureEn by remember(card.cardNum, card.feature, card.cut_in, card.hirameki, card.henso) { mutableStateOf<String?>(null) }
 
     var isTranslating by remember(card.cardNum) { mutableStateOf(false) }
     var translationRetry by remember(card.cardNum) { mutableIntStateOf(0) }
@@ -248,39 +250,69 @@ fun SingleCardDetailView(
         }.trim()
     }
 
-    // ระบบจัดการการแปลภาษาผ่าน GoogleTranslator (แก้ไขพารามิเตอร์ให้เรียบร้อยแล้ว)
-// ระบบจัดการการแปลภาษาผ่าน GoogleTranslator
-    LaunchedEffect(currentLanguage, card.cardNum, translationRetry) {
+    // PC bundle -> private translation file -> existing Gemini fallback.
+    // Source-hash validation prevents applying translations to changed card text.
+    LaunchedEffect(currentLanguage, card.cardNum, originalText,
+        card.name, card.type, card.color, translationRetry) {
         val languageCode = when (currentLanguage) {
             "TH" -> "th"
             "EN" -> "en"
             else -> return@LaunchedEffect
         }
+        val delimiter = " ||| "
+        val metaQuery = "${card.name}$delimiter${card.type}$delimiter${card.color}"
+
+        // Read bundled translations before using a network request. These remain
+        // preferred even if the user taps the same language button to retry.
+        val storedMeta = withContext(Dispatchers.IO) {
+            OfflineTranslationStore.get(context, card.cardNum, "meta", metaQuery, languageCode)
+        }
+        if (storedMeta != null) {
+            val fields = storedMeta.split("|||").map { it.trim() }
+            if (fields.size == 3 && fields.all { it.isNotBlank() }) {
+                if (languageCode == "th") {
+                    nameTh = fields[0]
+                    typeTh = fields[1]
+                    colorTh = fields[2]
+                } else {
+                    nameEn = fields[0]
+                    typeEn = fields[1]
+                    colorEn = fields[2]
+                }
+            }
+        }
+        val storedText = if (originalText.isNotBlank()) withContext(Dispatchers.IO) {
+            OfflineTranslationStore.get(context, card.cardNum, "text", originalText, languageCode)
+        } else null
+        if (storedText != null) {
+            if (languageCode == "th") featureTh = storedText else featureEn = storedText
+        }
 
         val forceRetry = retryLanguage == currentLanguage
-        val needMeta = forceRetry || (if (languageCode == "th") {
+        val needMeta = storedMeta == null && (forceRetry || if (languageCode == "th") {
             nameTh.isNullOrBlank()
         } else {
             nameEn.isNullOrBlank()
         })
-        val needText = originalText.isNotBlank() && (forceRetry || (if (languageCode == "th") {
-            featureTh.isNullOrBlank()
-        } else {
-            featureEn.isNullOrBlank()
-        }))
+        val needText = originalText.isNotBlank() && storedText == null &&
+            (forceRetry || if (languageCode == "th") {
+                featureTh.isNullOrBlank()
+            } else {
+                featureEn.isNullOrBlank()
+            })
 
-        if (!needMeta && !needText) return@LaunchedEffect
+        if (!needMeta && !needText) {
+            retryLanguage = null
+            return@LaunchedEffect
+        }
 
         isTranslating = true
         try {
             if (needMeta) {
-                val delimiter = " ||| "
-                val metaQuery = "${card.name}$delimiter${card.type}$delimiter${card.color}"
                 val result = GoogleTranslator.translate(
                     context, "${card.cardId}_meta", metaQuery, languageCode
                 )
                 val parts = result.split("|||").map { it.trim() }
-
                 if (result != metaQuery && parts.size == 3 && parts.all { it.isNotBlank() }) {
                     if (languageCode == "th") {
                         nameTh = parts[0]
@@ -291,17 +323,18 @@ fun SingleCardDetailView(
                         typeEn = parts[1]
                         colorEn = parts[2]
                     }
+                    withContext(Dispatchers.IO) {
+                        OfflineTranslationStore.save(context, card.cardNum, "meta", metaQuery,
+                            languageCode, result)
+                    }
                 } else {
-                    Toast.makeText(
-                        context,
-                        if (languageCode == "th") "à¸¢à¸±à¸‡à¹à¸›à¸¥à¸Šà¸·à¹ˆà¸­à¸à¸²à¸£à¹Œà¸”à¹„à¸¡à¹ˆà¸ªà¸³à¹€à¸£à¹‡à¸ˆ à¸à¸” TH à¸­à¸µà¸à¸„à¸£à¸±à¹‰à¸‡à¹€à¸žà¸·à¹ˆà¸­à¸¥à¸­à¸‡à¹ƒà¸«à¸¡à¹ˆ"
+                    Toast.makeText(context,
+                        if (languageCode == "th") "ยังแปลชื่อการ์ดไม่สำเร็จ กด TH เพื่อลองใหม่"
                         else "Card name translation failed. Tap EN to retry.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                        Toast.LENGTH_SHORT).show()
                 }
             }
 
-            // Card Text is requested independently, even if the name is already translated.
             if (needText) {
                 val result = GoogleTranslator.translate(
                     context, "${card.cardId}_text", originalText, languageCode
@@ -309,13 +342,15 @@ fun SingleCardDetailView(
                 if (result.isNotBlank() && result != originalText) {
                     if (languageCode == "th") featureTh = result.trim()
                     else featureEn = result.trim()
+                    withContext(Dispatchers.IO) {
+                        OfflineTranslationStore.save(context, card.cardNum, "text", originalText,
+                            languageCode, result)
+                    }
                 } else {
-                    Toast.makeText(
-                        context,
-                        if (languageCode == "th") "à¸¢à¸±à¸‡à¹à¸›à¸¥ Card Text à¹„à¸¡à¹ˆà¸ªà¸³à¹€à¸£à¹‡à¸ˆ à¸à¸” TH à¸­à¸µà¸à¸„à¸£à¸±à¹‰à¸‡à¹€à¸žà¸·à¹ˆà¸­à¸¥à¸­à¸‡à¹ƒà¸«à¸¡à¹ˆ"
+                    Toast.makeText(context,
+                        if (languageCode == "th") "ยังแปล Card Text ไม่สำเร็จ กด TH เพื่อลองใหม่"
                         else "Card Text translation failed. Tap EN to retry.",
-                        Toast.LENGTH_SHORT
-                    ).show()
+                        Toast.LENGTH_SHORT).show()
                 }
             }
         } finally {
