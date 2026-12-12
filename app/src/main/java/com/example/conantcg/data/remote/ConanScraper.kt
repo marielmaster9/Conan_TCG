@@ -2,119 +2,144 @@ package com.example.conantcg.data.remote
 
 import android.util.Log
 import com.example.conantcg.data.model.WebCard
-import kotlinx.coroutines.*
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import org.json.JSONObject
 import org.jsoup.Jsoup
+import java.io.IOException
 
 object ConanScraper {
     private const val TAG = "ConanScraper"
     private const val BASE_URL = "https://www.takaratomy.co.jp/products/conan-cardgame/cardlist/"
+    private const val MAX_PAGES = 200
+    const val MINIMUM_CATALOG_SIZE = 500
 
-    suspend fun fetchAllCards(onProgress: (Float, String) -> Unit): List<WebCard> = withContext(Dispatchers.IO) {
-        val allCards = mutableMapOf<String, WebCard>()
-        Log.d(TAG, "=== Starting Fetch Process (No Filters) ===")
-
-        try {
+    /** Returns only after pagination ends normally and the catalog passes a size sanity check. */
+    suspend fun fetchAllCards(onProgress: (Float, String) -> Unit): List<WebCard> =
+        withContext(Dispatchers.IO) {
+            val allCards = linkedMapOf<String, WebCard>()
             var page = 1
-            var hasMorePages = true
             var emptyPageCount = 0
+            var paginationEnded = false
+            Log.d(TAG, "Starting card catalog download")
 
-            // วนลูปดึงข้อมูลทีละหน้า โดยไม่ต้องใส่ Filter แพ็กเกจหรือสี
-            while (hasMorePages) {
-                // คำนวณ Progress แบบประมาณการ (สมมติว่าเว็บมีประมาณ 30+ หน้า) จะได้ % ที่สมูท
-                val fakeProgress = (page / 30f).coerceAtMost(0.95f)
-                val percent = (fakeProgress * 100).toInt()
-                onProgress(fakeProgress, "Downloading... $percent%") // แสดงผลเป็น % เหมือนเดิม
+            try {
+                while (page <= MAX_PAGES) {
+                    val progress = (page / 30f).coerceAtMost(0.95f)
+                    onProgress(progress, "Downloading")
 
-                try {
-                    val doc = Jsoup.connect(BASE_URL)
-                        .data("page", page.toString()) // ส่งแค่เลขหน้าไปอย่างเดียว
-                        .userAgent("Mozilla/5.0")
-                        .timeout(20000)
-                        .maxBodySize(0)
-                        .get()
+                    val doc = try {
+                        Jsoup.connect(BASE_URL)
+                            .data("page", page.toString())
+                            .userAgent("Mozilla/5.0")
+                            .timeout(20000)
+                            .maxBodySize(0)
+                            .get()
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (error: Exception) {
+                        throw IOException("Could not download page $page", error)
+                    }
 
-                    val pageCards = parseHtml(doc.html(), "Page $page")
+                    val pageCards = parseHtml(doc.html())
+                        .filter { it.id.isNotBlank() && it.cardNum.isNotBlank() }
 
                     if (pageCards.isEmpty()) {
                         emptyPageCount++
-                        // ถ้าดึงมาแล้วหน้าว่างติดกัน 2 ครั้ง แปลว่าหมดแล้วจริงๆ
+                        Log.d(TAG, "Page $page had no valid cards ($emptyPageCount/2)")
                         if (emptyPageCount >= 2) {
-                            hasMorePages = false
+                            paginationEnded = true
+                            break
                         }
                     } else {
                         emptyPageCount = 0
-                        var addedNewCard = false
-
-                        pageCards.forEach { card ->
-                            if (!allCards.containsKey(card.id)) {
-                                allCards[card.id] = card
-                                addedNewCard = true
-                            }
+                        val sizeBefore = allCards.size
+                        pageCards.forEach { card -> allCards.putIfAbsent(card.id, card) }
+                        if (allCards.size == sizeBefore) {
+                            Log.d(TAG, "Page $page repeated existing cards; pagination ended")
+                            paginationEnded = true
+                            break
                         }
-
-                        // ถ้ายิง Request ไปแล้วได้การ์ดซ้ำกับที่มีอยู่ทั้งหมด
-                        // (มักเกิดจากเว็บที่หน้าสุดท้ายแล้วกด Next ต่อ มันจะโชว์หน้าเดิม) ให้หยุดทำงาน
-                        if (!addedNewCard) {
-                            Log.d(TAG, "Page $page returned only existing cards. Stopping.")
-                            hasMorePages = false
-                        } else {
-                            Log.d(TAG, "Page $page fetched ${pageCards.size} cards. Total unique: ${allCards.size}")
-                            page++ // เพิ่มเลขหน้าเพื่อดึงรอบถัดไป
-                        }
+                        Log.d(TAG, "Page $page: ${pageCards.size} cards, ${allCards.size} unique total")
                     }
-                } catch (e: Exception) {
-                    Log.e(TAG, "Error fetching page $page", e)
-                    hasMorePages = false // หลุด Loop ถ้าเน็ตมีปัญหาหรือเว็บไม่ตอบสนอง
+                    page++
                 }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                Log.e(TAG, "Catalog fetch stopped at page $page", error)
+                throw if (error is IOException) error else IOException(
+                    "Could not read the card catalog at page $page", error
+                )
             }
 
-            // เมื่อเสร็จสมบูรณ์ ให้ปรับเป็น 100%
-            onProgress(1.0f, "Downloading... 100%")
+            if (!paginationEnded) {
+                throw IOException("Catalog pagination did not finish within $MAX_PAGES pages")
+            }
+            if (allCards.size < MINIMUM_CATALOG_SIZE) {
+                throw IOException(
+                    "Only ${allCards.size} cards were found; refusing an incomplete catalog"
+                )
+            }
 
-        } catch (e: Exception) {
-            Log.e(TAG, "Critical Error", e)
+            Log.d(TAG, "Catalog complete: ${allCards.size} unique cards")
+            onProgress(1f, "Downloaded ${allCards.size} cards")
+            allCards.values.toList()
         }
 
-        Log.d(TAG, "=== FINISHED === Total unique cards: ${allCards.size}")
-        return@withContext allCards.values.toList()
-    }
-
-    private fun parseHtml(html: String, source: String): List<WebCard> {
+    private fun parseHtml(html: String): List<WebCard> {
         val cards = mutableListOf<WebCard>()
         var idx = 0
 
         while (true) {
-            val dIdx = html.indexOf("data=", idx); if (dIdx == -1) break
-            val open = html.indexOf("{", dIdx)
-            if (open == -1 || open - dIdx > 50) { idx = dIdx + 5; continue }
+            val dataIndex = html.indexOf("data=", idx)
+            if (dataIndex == -1) break
+            val open = html.indexOf("{", dataIndex)
+            if (open == -1 || open - dataIndex > 50) {
+                idx = dataIndex + 5
+                continue
+            }
 
-            var brace = 0; var i = open; var inStr = false; var esc = false; var close = -1
+            var brace = 0
+            var i = open
+            var inString = false
+            var escaped = false
+            var close = -1
             while (i < html.length) {
-                val c = html[i]
-                if (c == '"' && !esc) inStr = !inStr
-                if (!inStr) { if (c == '{') brace++ else if (c == '}') brace-- }
-                esc = (c == '\\' && !esc)
-                if (brace == 0) { close = i; break }
+                val char = html[i]
+                if (char == '"' && !escaped) inString = !inString
+                if (!inString) {
+                    if (char == '{') brace++ else if (char == '}') brace--
+                }
+                escaped = char == '\\' && !escaped
+                if (brace == 0) {
+                    close = i
+                    break
+                }
                 i++
             }
+
             if (close != -1) {
                 try {
                     val rawJson = html.substring(open, close + 1)
                         .replace("&quot;", "\"")
                         .replace("\\&quot;", "\\\"")
-
                     val json = JSONObject(rawJson)
                     if (json.has("card_num")) {
-                        cards.add(WebCard.fromJson(json).copy(
-                            imageUrl = "https://www.takaratomy.co.jp/products/conan-cardgame/storage/card/" + json.optString("main_path")
-                        ))
+                        val card = WebCard.fromJson(json).copy(
+                            imageUrl = "https://www.takaratomy.co.jp/products/conan-cardgame/storage/card/" +
+                                json.optString("main_path")
+                        )
+                        if (card.id.isNotBlank() && card.cardNum.isNotBlank()) cards.add(card)
                     }
-                } catch (e: Exception) {
-                    // ปล่อยผ่านกรณีเกิด Error ตอนแปลง JSON
+                } catch (error: Exception) {
+                    Log.w(TAG, "Skipping an unreadable card record", error)
                 }
                 idx = close + 1
-            } else idx = open + 1
+            } else {
+                idx = open + 1
+            }
         }
         return cards
     }

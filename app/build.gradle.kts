@@ -78,6 +78,7 @@ dependencies {
     // Window size & translation cache
     implementation("androidx.compose.material3:material3-window-size-class")
     implementation("androidx.datastore:datastore-preferences:1.0.0")
+    implementation("androidx.work:work-runtime-ktx:2.10.1")
 
     // AI & Camera
     // Keep the old SDK temporarily until GoogleTranslator.kt migration is complete.

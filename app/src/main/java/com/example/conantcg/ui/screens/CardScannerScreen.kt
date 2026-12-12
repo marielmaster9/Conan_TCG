@@ -484,8 +484,11 @@ fun CardScannerScreen(
     val preferredNumberAngle = remember { AtomicReference<Float?>(null) }
     val preferredNumberBand = remember { AtomicReference<Int?>(null) }
 
-    val index = remember(viewModel.cardList.size) {
-        CardNumberIndex(viewModel.cardList.toList())
+    // Key by the catalog contents, not only its size. A refresh can replace
+    // card numbers/IDs while returning the same number of cards.
+    val scanCatalog = viewModel.cardList.toList()
+    val index = remember(scanCatalog) {
+        CardNumberIndex(scanCatalog)
     }
     val latestIndex by rememberUpdatedState(index)
 

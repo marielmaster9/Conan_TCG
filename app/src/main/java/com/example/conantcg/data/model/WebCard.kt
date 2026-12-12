@@ -3,6 +3,7 @@ package com.example.conantcg.data.model
 import com.example.conantcg.utils.CategoryMap
 import com.google.gson.annotations.SerializedName
 import org.json.JSONObject
+import org.jsoup.parser.Parser
 
 data class WebCard(
     @SerializedName("id") val id: String = "",
@@ -31,6 +32,20 @@ data class WebCard(
     @SerializedName("category2") val category2: String? = null,
     @SerializedName("category3") val category3: String? = null
 ) {
+    /** Decodes HTML entities from older cached records and current scraper data. */
+    fun decodedHtmlEntities(): WebCard = copy(
+        id = decodeHtml(id), cardId = decodeHtml(cardId), cardNum = decodeHtml(cardNum),
+        name = decodeHtml(name), type = decodeHtml(type), color = decodeHtml(color),
+        rarity = decodeHtml(rarity), ap = decodeHtml(ap), lp = decodeHtml(lp),
+        cost = decodeHtml(cost), feature = decodeHtml(feature), cut_in = decodeHtml(cut_in),
+        hirameki = decodeHtml(hirameki), henso = decodeHtml(henso),
+        imageUrl = decodeHtml(imageUrl), pack = decodeHtml(pack),
+        nameTh = nameTh?.let(::decodeHtml), text = text?.let(::decodeHtml),
+        textFormatted = textFormatted?.let(::decodeHtml),
+        category1 = category1?.let(::decodeHtml), category2 = category2?.let(::decodeHtml),
+        category3 = category3?.let(::decodeHtml)
+    )
+
     val categories: List<String> get() = listOfNotNull(category1, category2, category3)
         .flatMap { it.split(",", "、") }.map { it.trim() }
         .filter { it.isNotEmpty() && !it.equals("null", true) }
@@ -54,29 +69,39 @@ data class WebCard(
     }
 
     companion object {
+        private fun decodeHtml(value: String): String {
+            var decoded = value
+            repeat(3) {
+                val next = Parser.unescapeEntities(decoded, false)
+                if (next == decoded) return decoded
+                decoded = next
+            }
+            return decoded
+        }
+
         fun fromJson(json: JSONObject): WebCard = WebCard(
-            id = json.optString("id"),
-            cardId = json.optString("card_id").ifEmpty { json.optString("cardId") },
-            cardNum = json.optString("card_num").ifEmpty { json.optString("cardNum") },
-            name = json.optString("title").ifEmpty { json.optString("name") },
-            type = json.optString("type"),
-            color = json.optString("color"),
-            rarity = json.optString("rarity"),
-            ap = json.optString("ap"),
-            lp = json.optString("lp"),
-            cost = json.optString("cost"),
-            feature = json.optString("feature"),
-            cut_in = json.optString("cut_in"),
-            hirameki = json.optString("hirameki"),
-            henso = json.optString("henso"),
-            imageUrl = json.optString("imageUrl").ifEmpty { json.optString("image_url") },
-            pack = json.optString("package").ifEmpty { json.optString("pack") },
-            nameTh = json.optString("name_th").ifEmpty { json.optString("nameTh") }.ifEmpty { null },
-            text = json.optString("text").ifEmpty { null },
-            textFormatted = json.optString("text_formatted").ifEmpty { null },
-            category1 = json.optString("category1").ifEmpty { null },
-            category2 = json.optString("category2").ifEmpty { null },
-            category3 = json.optString("category3").ifEmpty { null }
+            id = decodeHtml(json.optString("id")),
+            cardId = decodeHtml(json.optString("card_id").ifEmpty { json.optString("cardId") }),
+            cardNum = decodeHtml(json.optString("card_num").ifEmpty { json.optString("cardNum") }),
+            name = decodeHtml(json.optString("title").ifEmpty { json.optString("name") }),
+            type = decodeHtml(json.optString("type")),
+            color = decodeHtml(json.optString("color")),
+            rarity = decodeHtml(json.optString("rarity")),
+            ap = decodeHtml(json.optString("ap")),
+            lp = decodeHtml(json.optString("lp")),
+            cost = decodeHtml(json.optString("cost")),
+            feature = decodeHtml(json.optString("feature")),
+            cut_in = decodeHtml(json.optString("cut_in")),
+            hirameki = decodeHtml(json.optString("hirameki")),
+            henso = decodeHtml(json.optString("henso")),
+            imageUrl = decodeHtml(json.optString("imageUrl").ifEmpty { json.optString("image_url") }),
+            pack = decodeHtml(json.optString("package").ifEmpty { json.optString("pack") }),
+            nameTh = decodeHtml(json.optString("name_th").ifEmpty { json.optString("nameTh") }).ifEmpty { null },
+            text = decodeHtml(json.optString("text")).ifEmpty { null },
+            textFormatted = decodeHtml(json.optString("text_formatted")).ifEmpty { null },
+            category1 = decodeHtml(json.optString("category1")).ifEmpty { null },
+            category2 = decodeHtml(json.optString("category2")).ifEmpty { null },
+            category3 = decodeHtml(json.optString("category3")).ifEmpty { null }
         )
     }
 }

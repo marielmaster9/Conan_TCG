@@ -29,6 +29,7 @@ import androidx.compose.material.icons.automirrored.filled.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.filled.KeyboardArrowRight
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Download
+import androidx.compose.material.icons.filled.Edit
 import androidx.compose.material.icons.filled.Favorite
 import androidx.compose.material.icons.filled.FavoriteBorder
 import androidx.compose.material.icons.filled.Remove
@@ -72,6 +73,7 @@ import com.example.conantcg.ui.viewmodel.CardViewModel
 import com.example.conantcg.utils.ConanTheme
 import com.example.conantcg.utils.GoogleTranslator
 import com.example.conantcg.utils.OfflineTranslationStore
+import com.example.conantcg.utils.TranslationQueueStore
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -226,6 +228,9 @@ fun SingleCardDetailView(
     var isTranslating by remember(card.cardNum) { mutableStateOf(false) }
     var translationRetry by remember(card.cardNum) { mutableIntStateOf(0) }
     var retryLanguage by remember(card.cardNum) { mutableStateOf<String?>(null) }
+    var showTranslationEditor by remember(card.cardNum) { mutableStateOf(false) }
+    var editedTranslation by remember(card.cardNum) { mutableStateOf("") }
+    var showJapaneseSourceInEditor by remember(card.cardNum) { mutableStateOf(false) }
 
     if (isCollectionMode) {
         LaunchedEffect(isCurrentPage, isEditingMode) {
@@ -236,19 +241,7 @@ fun SingleCardDetailView(
         }
     }
 
-    val featureText = card.feature.replace(Regex("<.*?>"), "").trim()
-    val cutInText = card.cut_in.replace(Regex("<.*?>"), "").trim()
-    val hiramekiText = card.hirameki.replace(Regex("<.*?>"), "").trim()
-    val hensoText = card.henso.replace(Regex("<.*?>"), "").trim()
-
-    val originalText = remember(card) {
-        buildString {
-            if (featureText.isNotBlank() && featureText != "null") append("★[カードの能力]\n").append(featureText).append("\n\n")
-            if (cutInText.isNotBlank() && cutInText != "null") append("♣[カットイン]\n").append(cutInText).append("\n\n")
-            if (hiramekiText.isNotBlank() && hiramekiText != "null") append("♦[ヒラメキ]\n").append(hiramekiText).append("\n\n")
-            if (hensoText.isNotBlank() && hensoText != "null") append("♠[変装]\n").append(hensoText)
-        }.trim()
-    }
+    val originalText = remember(card) { TranslationQueueStore.textSource(card) }
 
     // PC bundle -> private translation file -> existing Gemini fallback.
     // Source-hash validation prevents applying translations to changed card text.
@@ -288,7 +281,10 @@ fun SingleCardDetailView(
             if (languageCode == "th") featureTh = storedText else featureEn = storedText
         }
 
-        val forceRetry = retryLanguage == currentLanguage
+        val reviewedText = withContext(Dispatchers.IO) {
+            OfflineTranslationStore.isReviewed(context, card.cardNum, "text", originalText, languageCode)
+        }
+        val forceRetry = retryLanguage == currentLanguage && !reviewedText
         val needMeta = storedMeta == null && (forceRetry || if (languageCode == "th") {
             nameTh.isNullOrBlank()
         } else {
@@ -357,6 +353,91 @@ fun SingleCardDetailView(
             isTranslating = false
             retryLanguage = null
         }
+    }
+
+    if (showTranslationEditor) {
+        val languageCode = if (currentLanguage == "TH") "th" else "en"
+        AlertDialog(
+            onDismissRequest = { showTranslationEditor = false },
+            title = { Text(if (languageCode == "th") "แก้คำแปลภาษาไทย" else "Edit English translation") },
+            text = {
+                Column {
+                    Text(
+                        "บันทึกคำแปลที่แก้แล้วไว้ในโทรศัพท์เครื่องนี้",
+                        fontSize = 13.sp,
+                        color = Color.Gray
+                    )
+                    TextButton(
+                        onClick = { showJapaneseSourceInEditor = !showJapaneseSourceInEditor },
+                        contentPadding = PaddingValues(horizontal = 0.dp, vertical = 2.dp)
+                    ) {
+                        Text(
+                            if (showJapaneseSourceInEditor) "ซ่อนต้นฉบับภาษาญี่ปุ่น"
+                            else "ดูต้นฉบับภาษาญี่ปุ่น",
+                            fontSize = 12.sp
+                        )
+                    }
+                    if (showJapaneseSourceInEditor) {
+                        Text(
+                            text = originalText,
+                            modifier = Modifier.fillMaxWidth().heightIn(max = 120.dp)
+                                .verticalScroll(rememberScrollState()),
+                            fontSize = 12.sp,
+                            lineHeight = 17.sp,
+                            color = Color.DarkGray
+                        )
+                    }
+                    Spacer(Modifier.height(8.dp))
+                    OutlinedTextField(
+                        value = editedTranslation,
+                        onValueChange = { editedTranslation = it },
+                        modifier = Modifier.fillMaxWidth().heightIn(min = 160.dp, max = 280.dp),
+                        minLines = 6,
+                        maxLines = 12,
+                        textStyle = TextStyle(fontSize = 14.sp, lineHeight = 21.sp),
+                        placeholder = { Text("ใส่หรือปรับข้อความแปลที่นี่") }
+                    )
+                }
+            },
+            confirmButton = {
+                TextButton(
+                    enabled = editedTranslation.isNotBlank(),
+                    onClick = {
+                        scope.launch {
+                            val saved = withContext(Dispatchers.IO) {
+                                OfflineTranslationStore.saveReviewed(
+                                    context = context,
+                                    cardNum = card.cardNum,
+                                    kind = "text",
+                                    source = originalText,
+                                    language = languageCode,
+                                    result = editedTranslation
+                                )
+                            }
+                            if (saved) {
+                                if (languageCode == "th") featureTh = editedTranslation.trim()
+                                else featureEn = editedTranslation.trim()
+                                showTranslationEditor = false
+                                Toast.makeText(
+                                    context,
+                                    "บันทึกคำแปลที่ตรวจแล้วไว้ในเครื่องนี้",
+                                    Toast.LENGTH_SHORT
+                                ).show()
+                            } else {
+                                Toast.makeText(
+                                    context,
+                                    "บันทึกไม่ได้ ตรวจข้อความ ตัวเลข และสัญลักษณ์หัวข้อ",
+                                    Toast.LENGTH_LONG
+                                ).show()
+                            }
+                        }
+                    }
+                ) { Text("บันทึก") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTranslationEditor = false }) { Text("ยกเลิก") }
+            }
+        )
     }
 
     Column(
@@ -567,6 +648,30 @@ fun SingleCardDetailView(
         ) {
             Text("Card Text", fontSize = 16.sp, fontWeight = FontWeight.Bold, color = Color.Gray)
             Row(verticalAlignment = Alignment.CenterVertically) {
+                if (currentLanguage != "JP") {
+                    TextButton(
+                        onClick = {
+                            editedTranslation = if (currentLanguage == "TH") {
+                                featureTh ?: originalText
+                            } else {
+                                featureEn ?: originalText
+                            }
+                            showTranslationEditor = true
+                        },
+                        enabled = !isTranslating,
+                        contentPadding = PaddingValues(horizontal = 4.dp, vertical = 0.dp),
+                        modifier = Modifier.height(32.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Edit,
+                            contentDescription = null,
+                            tint = ConanTheme.BlueSuit,
+                            modifier = Modifier.size(15.dp)
+                        )
+                        Spacer(Modifier.width(3.dp))
+                        Text("แก้ไข", fontSize = 11.sp, color = ConanTheme.BlueSuit)
+                    }
+                }
                 if (isTranslating) {
                     CircularProgressIndicator(modifier = Modifier.size(16.dp), strokeWidth = 2.dp)
                     Spacer(Modifier.width(8.dp))

@@ -1,156 +1,189 @@
 package com.example.conantcg.data.repository
 
 import android.content.Context
+import android.util.AtomicFile
+import android.util.Log
 import com.example.conantcg.data.model.Deck
 import com.example.conantcg.data.model.WebCard
 import com.example.conantcg.data.remote.ConanScraper
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import java.io.File
+import java.io.IOException
+
+data class CardCatalogLoadResult(
+    val cards: List<WebCard>,
+    /** True only when a complete catalog was downloaded and safely written to cache. */
+    val cacheUpdated: Boolean
+)
 
 class CardRepository(private val context: Context) {
-    // ไฟล์ Cache สำหรับรายการการ์ดทั้งหมด
-    private val CACHE_FILE = "conan_cards_cache.json"
-
-    // ไฟล์สำหรับเก็บข้อมูล User
-    private val COLLECTION_FILE = "user_collection.json"
-    private val DECKS_FILE = "user_decks.json"
-
+    private val cacheFileName = "conan_cards_cache.json"
+    private val collectionFileName = "user_collection.json"
+    private val decksFileName = "user_decks.json"
     private val gson = Gson()
 
-    // --- 1. Get Cards (ปรับปรุง: เพิ่ม Retry และ Fallback) ---
-    suspend fun getCards(force: Boolean, onProgress: (Float, String) -> Unit): List<WebCard> = withContext(Dispatchers.IO) {
-        val file = File(context.cacheDir, CACHE_FILE)
+    suspend fun getCards(
+        force: Boolean,
+        onProgress: (Float, String) -> Unit
+    ): CardCatalogLoadResult = withContext(Dispatchers.IO) {
+        val cacheFile = File(context.cacheDir, cacheFileName)
+        val backupCache = readCardCache(cacheFile)
 
-        // [Step 1] เตรียมข้อมูล Backup จากไฟล์ Cache เก่าไว้ก่อนเสมอ
-        var backupCache: List<WebCard> = emptyList()
-        if (file.exists()) {
-            try {
-                val jsonStr = file.readText()
-                if (jsonStr.isNotBlank()) {
-                    val arr = JSONArray(jsonStr)
-                    val list = mutableListOf<WebCard>()
-                    for (i in 0 until arr.length()) {
-                        list.add(WebCard.fromJson(arr.getJSONObject(i)))
-                    }
-                    backupCache = list
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-            }
-        }
-
-        // [Step 2] ถ้า User ไม่ได้กด Refresh (force=false) และมีของเก่า -> ใช้ของเก่าเลย (เร็ว)
         if (!force && backupCache.isNotEmpty()) {
-            onProgress(1.0f, "Loaded from cache")
-            return@withContext backupCache
+            onProgress(1f, "Loaded ${backupCache.size} cards from cache")
+            return@withContext CardCatalogLoadResult(backupCache, cacheUpdated = false)
         }
 
-        // [Step 3] ถ้าต้องโหลดใหม่ -> เข้าสู่โหมด Retry (ลอง 3 ครั้ง)
-        var onlineCards: List<WebCard> = emptyList()
-        var attempt = 0
-        val maxRetries = 3
-
-        while (attempt < maxRetries) {
+        var downloaded: List<WebCard> = emptyList()
+        var lastError: Exception? = null
+        for (attemptIndex in 0 until MAX_UPDATE_ATTEMPTS) {
             try {
-                attempt++
-                onProgress(0.1f * attempt, "Connecting to server (Attempt $attempt)...")
-
-                // เรียก Scraper
+                val attempt = attemptIndex + 1
+                onProgress(0.05f, "Connecting to server (Attempt $attempt)...")
                 val result = ConanScraper.fetchAllCards(onProgress)
-
-                if (result.isNotEmpty()) {
-                    onlineCards = result
-                    break // ถ้าได้ข้อมูลแล้ว ให้หยุดลองทันที
-                } else {
-                    // ถ้า Server ตอบ 500 หรือ Scraper พัง จะได้ list ว่าง -> ให้โยน Error เพื่อเข้า catch
-                    throw Exception("Empty result from server")
-                }
-            } catch (e: Exception) {
-                e.printStackTrace()
-                if (attempt < maxRetries) {
-                    onProgress(0.0f, "Server Error. Retrying in 2s...")
-                    delay(2000) // รอ 2 วินาทีก่อนลองใหม่
+                validateDownloadedCatalog(result, backupCache.size)
+                downloaded = result
+                break
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                lastError = error
+                Log.w(TAG, "Catalog update attempt ${attemptIndex + 1} failed validation", error)
+                if (attemptIndex + 1 < MAX_UPDATE_ATTEMPTS) {
+                    onProgress(0f, "Update incomplete. Retrying in 2 seconds...")
+                    delay(2000)
                 }
             }
         }
 
-        // [Step 4] ตัดสินใจว่าจะใช้อะไร (หัวใจสำคัญ)
-        if (onlineCards.isNotEmpty()) {
-            // A. กรณีสำเร็จ: บันทึกของใหม่ลงไฟล์ แล้วส่งของใหม่กลับไป
-            try {
-                val arr = JSONArray()
-                onlineCards.distinctBy { it.id }.forEach { arr.put(it.toJson()) }
-                file.writeText(arr.toString())
-            } catch (e: Exception) {
-                e.printStackTrace()
+        if (downloaded.isNotEmpty()) {
+            return@withContext try {
+                writeCatalogAtomically(cacheFile, downloaded)
+                CardCatalogLoadResult(downloaded, cacheUpdated = true)
+            } catch (error: Exception) {
+                Log.e(TAG, "New catalog loaded, but safe cache write failed", error)
+                onProgress(1f, "New cards loaded, but the offline copy could not be saved")
+                CardCatalogLoadResult(downloaded, cacheUpdated = false)
             }
-            return@withContext onlineCards
+        }
+
+        val reason = lastError?.message?.takeIf(String::isNotBlank)
+        if (backupCache.isNotEmpty()) {
+            onProgress(
+                1f,
+                "Update incomplete; kept saved catalog (${backupCache.size} cards). ${reason.orEmpty()}"
+            )
+            CardCatalogLoadResult(backupCache, cacheUpdated = false)
         } else {
-            // B. กรณีล้มเหลว (Server 500 ทั้ง 3 รอบ):
-            // "งัดของเก่ามาใช้ (Fallback)" แทนที่จะส่งค่าว่าง
-            if (backupCache.isNotEmpty()) {
-                onProgress(1.0f, "Server Error. Showing offline data.")
-                return@withContext backupCache
-            } else {
-                // C. กรณีเลวร้ายสุด: เน็ตไม่มี และไฟล์เก่าก็ไม่มี
-                onProgress(1.0f, "Failed to load data.")
-                return@withContext emptyList()
+            onProgress(1f, "Catalog update failed; no saved catalog is available. ${reason.orEmpty()}")
+            CardCatalogLoadResult(emptyList(), cacheUpdated = false)
+        }
+    }
+
+    private fun readCardCache(file: File): List<WebCard> {
+        if (!file.exists()) return emptyList()
+        return try {
+            val json = file.readText()
+            if (json.isBlank()) return emptyList()
+            val array = JSONArray(json)
+            val cards = buildList {
+                for (index in 0 until array.length()) {
+                    val card = WebCard.fromJson(array.getJSONObject(index)).decodedHtmlEntities()
+                    if (card.id.isNotBlank() && card.cardNum.isNotBlank()) add(card)
+                }
+            }.distinctBy { it.id }
+            if (cards.size < ConanScraper.MINIMUM_CATALOG_SIZE) {
+                Log.w(TAG, "Ignoring undersized card cache (${cards.size} cards)")
+                emptyList()
+            } else cards
+        } catch (error: Exception) {
+            Log.w(TAG, "Saved card catalog could not be read", error)
+            emptyList()
+        }
+    }
+
+    private fun validateDownloadedCatalog(cards: List<WebCard>, previousCount: Int) {
+        val validUnique = cards.asSequence()
+            .filter { it.id.isNotBlank() && it.cardNum.isNotBlank() }
+            .distinctBy { it.id }
+            .count()
+        require(validUnique >= ConanScraper.MINIMUM_CATALOG_SIZE) {
+            "Only $validUnique valid cards were downloaded"
+        }
+        if (previousCount >= ConanScraper.MINIMUM_CATALOG_SIZE) {
+            val minimumExpected = (previousCount * MINIMUM_RETAINED_CATALOG_RATIO).toInt()
+            require(validUnique >= minimumExpected) {
+                "Downloaded $validUnique cards, below the safe threshold of $minimumExpected"
             }
         }
     }
 
-    // --- 2. Load/Save Collection (เหมือนเดิม) ---
-    fun loadCollection(): Map<String, Int> {
-        val file = File(context.filesDir, COLLECTION_FILE)
-        if (!file.exists()) return emptyMap()
+    private fun writeCatalogAtomically(file: File, cards: List<WebCard>) {
+        val array = JSONArray().apply { cards.forEach { put(it.toJson()) } }
+        val atomic = AtomicFile(file)
+        val output = atomic.startWrite()
+        try {
+            output.write(array.toString().toByteArray(Charsets.UTF_8))
+            atomic.finishWrite(output)
+        } catch (error: Exception) {
+            atomic.failWrite(output)
+            throw IOException("Could not safely save the new card catalog", error)
+        }
+    }
 
+    fun loadCollection(): Map<String, Int> {
+        val file = File(context.filesDir, collectionFileName)
+        if (!file.exists()) return emptyMap()
         return try {
             val type = object : TypeToken<Map<String, Int>>() {}.type
             gson.fromJson(file.readText(), type) ?: emptyMap()
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not read collection", error)
             emptyMap()
         }
     }
 
     fun saveCollection(map: Map<String, Int>) {
         try {
-            val jsonString = gson.toJson(map)
-            context.openFileOutput(COLLECTION_FILE, Context.MODE_PRIVATE).use {
-                it.write(jsonString.toByteArray())
+            context.openFileOutput(collectionFileName, Context.MODE_PRIVATE).use {
+                it.write(gson.toJson(map).toByteArray())
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not save collection", error)
         }
     }
 
-    // --- 3. Load/Save Decks (เหมือนเดิม) ---
     fun loadDecks(): List<Deck> {
-        val file = File(context.filesDir, DECKS_FILE)
+        val file = File(context.filesDir, decksFileName)
         if (!file.exists()) return emptyList()
-
         return try {
             val type = object : TypeToken<List<Deck>>() {}.type
             gson.fromJson(file.readText(), type) ?: emptyList()
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not read decks", error)
             emptyList()
         }
     }
 
     fun saveDecks(list: List<Deck>) {
         try {
-            val jsonString = gson.toJson(list)
-            context.openFileOutput(DECKS_FILE, Context.MODE_PRIVATE).use {
-                it.write(jsonString.toByteArray())
+            context.openFileOutput(decksFileName, Context.MODE_PRIVATE).use {
+                it.write(gson.toJson(list).toByteArray())
             }
-        } catch (e: Exception) {
-            e.printStackTrace()
+        } catch (error: Exception) {
+            Log.e(TAG, "Could not save decks", error)
         }
+    }
+
+    private companion object {
+        const val TAG = "CardRepository"
+        const val MAX_UPDATE_ATTEMPTS = 2
+        const val MINIMUM_RETAINED_CATALOG_RATIO = 0.90
     }
 }

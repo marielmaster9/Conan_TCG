@@ -9,6 +9,8 @@ import com.example.conantcg.R
 import com.example.conantcg.data.model.*
 import com.example.conantcg.data.repository.CardRepository
 import com.example.conantcg.utils.GoogleTranslator
+import com.example.conantcg.utils.TranslationQueueStore
+import com.example.conantcg.utils.TranslationQueueWork
 import kotlinx.coroutines.*
 import org.json.JSONObject
 import org.jsoup.Jsoup
@@ -184,17 +186,36 @@ class CardViewModel(app: Application) : AndroidViewModel(app) {
 
                 if (cardList.isEmpty() || shouldFetchFromWeb) {
                     isLoading = true
-                    val res = repo.getCards(shouldFetchFromWeb) { p, s ->
-                        progress = p
-                        statusText = s
+                    try {
+                        val result = repo.getCards(shouldFetchFromWeb) { p, s ->
+                            progress = p
+                            statusText = s
+                        }
+                        if (result.cards.isNotEmpty()) {
+                            cardList.clear()
+                            cardList.addAll(result.cards)
+                            // Queue only source-hash-missing translations. This also recovers
+                            // pending queue work after an app update or a previously paused run.
+                            withContext(Dispatchers.IO) {
+                                TranslationQueueStore.enqueueMissing(getApplication(), result.cards)
+                            }
+                            val shouldStartTranslation = withContext(Dispatchers.IO) {
+                                !TranslationQueueStore.isPaused(getApplication()) &&
+                                    TranslationQueueStore.snapshot(getApplication()).queued > 0
+                            }
+                            if (shouldStartTranslation) {
+                                TranslationQueueWork.enqueue(getApplication())
+                            }
+                        }
+                        // Do not postpone the next refresh after a failed or unsafe download.
+                        if (shouldFetchFromWeb && result.cacheUpdated) {
+                            prefs.edit()
+                                .putLong("last_card_update", System.currentTimeMillis())
+                                .apply()
+                        }
+                    } finally {
+                        isLoading = false
                     }
-                    if (res.isNotEmpty()) {
-                        cardList.clear()
-                        cardList.addAll(res)
-                        if (shouldFetchFromWeb) prefs.edit()
-                            .putLong("last_card_update", currentTime).apply()
-                    }
-                    isLoading = false
                 }
             } finally {
                 isUpdatingData = false

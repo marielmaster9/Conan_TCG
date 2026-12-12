@@ -35,9 +35,17 @@ import androidx.compose.ui.unit.sp
 import com.example.conantcg.R
 import com.example.conantcg.data.model.Deck
 import com.example.conantcg.ui.viewmodel.CardViewModel
+import com.example.conantcg.utils.OfflineTranslationStore
+import com.example.conantcg.utils.ConanTheme
+import com.example.conantcg.utils.TranslationQueueEntry
+import com.example.conantcg.utils.TranslationQueueSnapshot
+import com.example.conantcg.utils.TranslationQueueStatus
+import com.example.conantcg.utils.TranslationQueueStore
+import com.example.conantcg.utils.TranslationQueueWork
 import com.google.gson.Gson
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -60,7 +68,9 @@ private data class ConanBackupData(
     val collection: Map<String, Int>,
     val decks: List<Deck>,
     val folders: List<String>,
-    val wishlist: Map<String, Set<String>>
+    val wishlist: Map<String, Set<String>>,
+    val reviewedTranslations: String = OfflineTranslationStore.emptyReviewedDocument().toString(),
+    val reviewedTranslationCount: Int = 0
 ) {
     val cardTypes: Int get() = collection.size
     val cardCopies: Long get() = collection.values.sumOf { it.toLong() }
@@ -78,7 +88,10 @@ private object ConanBackupEngine {
     private val gson = Gson()
 
     // Always call capture on Main thread: reading Compose snapshot state.
-    fun capture(vm: CardViewModel): ConanBackupData {
+    fun capture(
+        vm: CardViewModel,
+        reviewedTranslations: JSONObject = OfflineTranslationStore.emptyReviewedDocument()
+    ): ConanBackupData {
         val folderNames = vm.wishlistFolders.toList()
         return ConanBackupData(
             createdAt = System.currentTimeMillis(),
@@ -89,7 +102,11 @@ private object ConanBackupEngine {
             folders = folderNames,
             wishlist = folderNames.associateWith { folder ->
                 vm.wishlistedCardsMap[folder]?.toSet() ?: emptySet()
-            }
+            },
+            reviewedTranslations = reviewedTranslations.toString(),
+            reviewedTranslationCount = OfflineTranslationStore.reviewedTranslationCount(
+                reviewedTranslations
+            )
         )
     }
 
@@ -122,6 +139,7 @@ private object ConanBackupEngine {
             .put("collection", collectionJson)
             .put("decks", deckArray)
             .put("wishlist", wishlistJson)
+            .put("reviewedTranslations", JSONObject(data.reviewedTranslations))
 
         val result = root.toString()
         require(result.toByteArray(Charsets.UTF_8).size <= MAX_BACKUP_SIZE) {
@@ -198,7 +216,24 @@ private object ConanBackupEngine {
             }
             wishlist[folder] = codes
         }
-        return ConanBackupData(timestamp, collection, decks, folders, wishlist)
+        val reviewedTranslations = if (root.has("reviewedTranslations")) {
+            OfflineTranslationStore.sanitizeReviewedDocument(
+                root.getJSONObject("reviewedTranslations")
+            )
+        } else {
+            OfflineTranslationStore.emptyReviewedDocument()
+        }
+        return ConanBackupData(
+            createdAt = timestamp,
+            collection = collection,
+            decks = decks,
+            folders = folders,
+            wishlist = wishlist,
+            reviewedTranslations = reviewedTranslations.toString(),
+            reviewedTranslationCount = OfflineTranslationStore.reviewedTranslationCount(
+                reviewedTranslations
+            )
+        )
     }
 
     private fun readPositiveCounts(json: JSONObject): Map<String, Int> {
@@ -287,6 +322,10 @@ private object ConanBackupEngine {
                 gson.toJson(replacement.decks).toByteArray(Charsets.UTF_8)
             )
             saveWishlistPreferences(prefs, replacement)
+            OfflineTranslationStore.restoreReviewed(
+                context,
+                JSONObject(replacement.reviewedTranslations)
+            )
         } catch (failure: Exception) {
             runCatching { rollbackFile(collectionFile, oldCollection) }
                 .onFailure { failure.addSuppressed(it) }
@@ -392,12 +431,12 @@ private object ConanBackupEngine {
 
 private object VaultColors {
     val background = Color(0xFF0C1019)
-    val surface = Color(0xFF141C2C)
+    val surface = Color(0xEE111A2B)
     val surfaceRaised = Color(0xFF1C2940)
     val border = Color(0xFF33435A)
-    val blue = Color(0xFF3389E5)
-    val red = Color(0xFFE53935)
-    val gold = Color(0xFFF5C453)
+    val blue = Color(0xFF42A5F5)
+    val red = ConanTheme.BowTieRed
+    val gold = Color(0xFF90CAF9)
     val green = Color(0xFF61D3AB)
     val white = Color(0xFFF4F7FC)
     val muted = Color(0xFFBAC7D9)
@@ -416,10 +455,21 @@ fun BackupRestoreScreen(
     var busy by remember { mutableStateOf(false) }
     var exportJson by remember { mutableStateOf<String?>(null) }
     var pendingRestore by remember { mutableStateOf<ConanBackupData?>(null) }
+    var queueSnapshot by remember { mutableStateOf(TranslationQueueSnapshot(emptyList(), paused = false)) }
+    var showTranslationReview by remember { mutableStateOf(false) }
     var hasRecovery by remember {
         mutableStateOf(ConanBackupEngine.hasRecovery(context))
     }
     var lastSavedAt by remember { mutableStateOf<Long?>(null) }
+
+    LaunchedEffect(context) {
+        while (true) {
+            queueSnapshot = withContext(Dispatchers.IO) {
+                TranslationQueueStore.snapshot(context)
+            }
+            delay(1500)
+        }
+    }
 
     val createDocument = rememberLauncherForActivityResult(
         ActivityResultContracts.CreateDocument("application/json")
@@ -465,17 +515,32 @@ fun BackupRestoreScreen(
 
     fun beginBackup() {
         if (busy) return
-        try {
-            exportJson = ConanBackupEngine.encode(
-                ConanBackupEngine.capture(viewModel)
-            )
-            val stamp = SimpleDateFormat(
-                "yyyyMMdd_HHmmss", Locale.US
-            ).format(Date())
-            createDocument.launch("ConanTCG_CaseFile_$stamp.json")
+        val snapshot = try {
+            ConanBackupEngine.capture(viewModel)
         } catch (error: Exception) {
-            scope.launch {
+            scope.launch { snackbarHost.showSnackbar("Backup error: ${error.message}") }
+            return
+        }
+        scope.launch {
+            busy = true
+            try {
+                exportJson = withContext(Dispatchers.IO) {
+                    val reviewed = OfflineTranslationStore.exportReviewed(context)
+                    val data = snapshot.copy(
+                        reviewedTranslations = reviewed.toString(),
+                        reviewedTranslationCount =
+                            OfflineTranslationStore.reviewedTranslationCount(reviewed)
+                    )
+                    ConanBackupEngine.encode(data)
+                }
+                val stamp = SimpleDateFormat(
+                    "yyyyMMdd_HHmmss", Locale.US
+                ).format(Date())
+                createDocument.launch("ConanTCG_CaseFile_$stamp.json")
+            } catch (error: Exception) {
                 snackbarHost.showSnackbar("Backup error: ${error.message}")
+            } finally {
+                busy = false
             }
         }
     }
@@ -485,11 +550,24 @@ fun BackupRestoreScreen(
     val decks = viewModel.allDecks.size
     val folders = viewModel.wishlistFolders.size
 
+    Box(Modifier.fillMaxSize()) {
+        Image(
+            painter = painterResource(R.drawable.bg),
+            contentDescription = null,
+            modifier = Modifier.fillMaxSize(),
+            contentScale = ContentScale.Crop
+        )
+
     Scaffold(
-        containerColor = VaultColors.background,
+        containerColor = Color.Transparent,
         snackbarHost = { SnackbarHost(snackbarHost) },
         topBar = {
             TopAppBar(
+                modifier = Modifier.background(
+                    Brush.verticalGradient(
+                        colors = listOf(ConanTheme.BlueSuit, Color(0xFF151C5E))
+                    )
+                ),
                 title = {
                     Column {
                         Text(
@@ -525,7 +603,7 @@ fun BackupRestoreScreen(
                     )
                 },
                 colors = TopAppBarDefaults.topAppBarColors(
-                    containerColor = VaultColors.background
+                    containerColor = Color.Transparent
                 )
             )
         }
@@ -613,6 +691,26 @@ fun BackupRestoreScreen(
                 }
             }
 
+            TranslationQueuePreviewCard(
+                snapshot = queueSnapshot,
+                onPauseToggle = {
+                    scope.launch {
+                        val pause = !queueSnapshot.paused
+                        withContext(Dispatchers.IO) { TranslationQueueStore.setPaused(context, pause) }
+                        if (pause) TranslationQueueWork.pause(context) else TranslationQueueWork.enqueue(context)
+                        queueSnapshot = withContext(Dispatchers.IO) { TranslationQueueStore.snapshot(context) }
+                    }
+                },
+                onRetryFailed = {
+                    scope.launch {
+                        val count = withContext(Dispatchers.IO) { TranslationQueueStore.retryFailed(context) }
+                        if (count > 0) TranslationQueueWork.enqueue(context)
+                        queueSnapshot = withContext(Dispatchers.IO) { TranslationQueueStore.snapshot(context) }
+                    }
+                },
+                onReviewClick = { showTranslationReview = true }
+            )
+
             VaultSectionHeading(
                 number = "02",
                 title = "SEAL THE CASE",
@@ -624,7 +722,7 @@ fun BackupRestoreScreen(
                 caseNumber = "CASE ACTION / B-001",
                 title = "Preserve the Evidence",
                 body = "Archive your Collection, Decks and Wishlist into one portable JSON case file.",
-                accent = VaultColors.blue,
+                accent = VaultColors.red,
                 icon = Icons.Default.CloudUpload,
                 buttonIcon = Icons.Default.SaveAlt,
                 buttonLabel = "CREATE BACKUP FILE",
@@ -743,6 +841,7 @@ fun BackupRestoreScreen(
             Spacer(Modifier.height(20.dp))
         }
     }
+    }
 
     pendingRestore?.let { backup ->
         AlertDialog(
@@ -782,9 +881,13 @@ fun BackupRestoreScreen(
                     VaultPreviewRow("Deck files", backup.decks.size.toString())
                     VaultPreviewRow("Wishlist folders", backup.folders.size.toString())
                     VaultPreviewRow("Wishlist entries", backup.wishlistEntries.toString())
+                    VaultPreviewRow(
+                        "Reviewed translations",
+                        backup.reviewedTranslationCount.toString()
+                    )
                     HorizontalDivider(color = VaultColors.border)
                     Text(
-                        "WARNING: Restoring replaces the current Collection, Decks and Wishlist. A local recovery copy is created first.",
+                        "Restoring replaces Collection, Decks and Wishlist. Reviewed translations are merged by card and source text; a local recovery copy is created first.",
                         color = Color(0xFFFF9690),
                         fontSize = 12.sp
                     )
@@ -797,10 +900,18 @@ fun BackupRestoreScreen(
                         containerColor = VaultColors.red
                     ),
                     onClick = {
-                        val previous = ConanBackupEngine.capture(viewModel)
+                        val previousSnapshot = ConanBackupEngine.capture(viewModel)
                         scope.launch {
                             busy = true
                             try {
+                                val previous = withContext(Dispatchers.IO) {
+                                    val reviewed = OfflineTranslationStore.exportReviewed(context)
+                                    previousSnapshot.copy(
+                                        reviewedTranslations = reviewed.toString(),
+                                        reviewedTranslationCount =
+                                            OfflineTranslationStore.reviewedTranslationCount(reviewed)
+                                    )
+                                }
                                 withContext(Dispatchers.IO) {
                                     ConanBackupEngine.persistRestore(
                                         context = context,
@@ -835,7 +946,395 @@ fun BackupRestoreScreen(
             }
         )
     }
+
+    if (showTranslationReview) {
+        TranslationQueueReviewSheet(
+            context = context,
+            snapshot = queueSnapshot,
+            onDismiss = { showTranslationReview = false },
+            onRetryFailed = {
+                scope.launch {
+                    val count = withContext(Dispatchers.IO) { TranslationQueueStore.retryFailed(context) }
+                    if (count > 0) TranslationQueueWork.enqueue(context)
+                    queueSnapshot = withContext(Dispatchers.IO) { TranslationQueueStore.snapshot(context) }
+                }
+            },
+            onQueueChanged = {
+                scope.launch { queueSnapshot = withContext(Dispatchers.IO) { TranslationQueueStore.snapshot(context) } }
+            }
+        )
+    }
 }
+
+@Composable
+private fun TranslationQueuePreviewCard(
+    snapshot: TranslationQueueSnapshot,
+    onPauseToggle: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onReviewClick: () -> Unit
+) {
+    val progress = if (snapshot.total == 0) 0f else snapshot.completed.toFloat() / snapshot.total
+    Card(
+        colors = CardDefaults.cardColors(containerColor = VaultColors.surface),
+        border = BorderStroke(1.dp, VaultColors.border),
+        shape = RoundedCornerShape(16.dp)
+    ) {
+        Column(Modifier.fillMaxWidth().padding(15.dp)) {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                Box(
+                    Modifier.size(38.dp)
+                        .clip(RoundedCornerShape(11.dp))
+                        .background(VaultColors.blue.copy(alpha = 0.16f)),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Icon(Icons.Default.Translate, contentDescription = null, tint = VaultColors.blue)
+                }
+                Spacer(Modifier.width(11.dp))
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        "TRANSLATION DESK",
+                        color = VaultColors.white,
+                        fontWeight = FontWeight.Black,
+                        fontSize = 13.sp,
+                        letterSpacing = 0.7.sp
+                    )
+                    Text(
+                        "แปลการ์ดที่ยังขาดคำแปลอัตโนมัติ",
+                        color = VaultColors.muted,
+                        fontSize = 11.sp
+                    )
+                }
+                VaultStamp(if (snapshot.paused) "พักคิว" else if (snapshot.queued + snapshot.translating > 0) "กำลังทำงาน" else "พร้อมใช้งาน", if (snapshot.paused) VaultColors.gold else VaultColors.green)
+            }
+
+            Spacer(Modifier.height(16.dp))
+            Row(verticalAlignment = Alignment.Bottom) {
+                Text(snapshot.completed.toString(), color = VaultColors.white, fontSize = 30.sp, fontWeight = FontWeight.Black)
+                Spacer(Modifier.width(6.dp))
+                Text("/ ${snapshot.total} พร้อมใช้", color = VaultColors.muted, fontSize = 12.sp, modifier = Modifier.padding(bottom = 5.dp))
+                Spacer(Modifier.weight(1f))
+                Text("${(progress * 100).toInt()}%", color = VaultColors.green, fontWeight = FontWeight.Black, fontSize = 13.sp)
+            }
+            Spacer(Modifier.height(7.dp))
+            LinearProgressIndicator(
+                progress = { progress },
+                modifier = Modifier.fillMaxWidth().height(7.dp).clip(RoundedCornerShape(10.dp)),
+                color = VaultColors.green,
+                trackColor = VaultColors.surfaceRaised
+            )
+            Spacer(Modifier.height(12.dp))
+
+            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                TranslationQueueCount("กำลังแปล", snapshot.translating.toString(), VaultColors.blue, Modifier.weight(1f))
+                TranslationQueueCount("รอคิว", snapshot.queued.toString(), VaultColors.gold, Modifier.weight(1f))
+                TranslationQueueCount("มีปัญหา", snapshot.failed.toString(), VaultColors.red, Modifier.weight(1f))
+            }
+
+            Spacer(Modifier.height(13.dp))
+            Row(
+                Modifier.fillMaxWidth()
+                    .clip(RoundedCornerShape(10.dp))
+                    .background(VaultColors.surfaceRaised)
+                    .padding(horizontal = 11.dp, vertical = 10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = VaultColors.gold, modifier = Modifier.size(17.dp))
+                Spacer(Modifier.width(8.dp))
+                val active = snapshot.entries.firstOrNull { it.status == TranslationQueueStatus.TRANSLATING }
+                Column(Modifier.weight(1f)) {
+                    Text(
+                        active?.let { "กำลังแปล  ${it.cardNum} · ${it.language.uppercase()}" }
+                            ?: if (snapshot.paused) "คิวแปลพักอยู่" else "รอการ์ดใหม่หรือรอเครือข่าย",
+                        color = VaultColors.white,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text("บันทึกคำแปลลงเครื่อง เปิดดูได้แม้ออฟไลน์", color = VaultColors.muted, fontSize = 10.sp)
+                }
+                if (active != null) CircularProgressIndicator(color = VaultColors.blue, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+            }
+
+            Spacer(Modifier.height(13.dp))
+            Text(
+                "ทำงานเมื่อมีอินเทอร์เน็ต · คำแปล AI ตรวจและแก้ไขได้ก่อนยืนยัน",
+                color = VaultColors.muted,
+                fontSize = 10.sp
+            )
+            Spacer(Modifier.height(8.dp))
+            Button(
+                onClick = onReviewClick,
+                enabled = snapshot.ready > 0,
+                modifier = Modifier.fillMaxWidth().height(46.dp),
+                shape = RoundedCornerShape(10.dp),
+                colors = ButtonDefaults.buttonColors(containerColor = VaultColors.blue)
+            ) {
+                Icon(Icons.Default.EditNote, contentDescription = null, modifier = Modifier.size(18.dp))
+                Spacer(Modifier.width(7.dp))
+                Text("ตรวจคำแปลที่พร้อมใช้  ·  ${snapshot.ready}", fontWeight = FontWeight.Black, fontSize = 12.sp)
+            }
+            if (snapshot.failed > 0) {
+                TextButton(onClick = onRetryFailed, modifier = Modifier.fillMaxWidth()) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(17.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("ลองแปลรายการที่มีปัญหาอีกครั้ง · ${snapshot.failed}", fontWeight = FontWeight.Bold)
+                }
+            }
+            OutlinedButton(
+                onClick = onPauseToggle,
+                modifier = Modifier.fillMaxWidth().height(42.dp),
+                shape = RoundedCornerShape(10.dp),
+                border = BorderStroke(1.dp, VaultColors.border),
+                colors = ButtonDefaults.outlinedButtonColors(contentColor = VaultColors.muted)
+            ) {
+                Icon(
+                    if (snapshot.paused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                    contentDescription = null,
+                    modifier = Modifier.size(17.dp)
+                )
+                Spacer(Modifier.width(6.dp))
+                Text(if (snapshot.paused) "เริ่มคิวต่อ" else "พักคิวแปล", fontWeight = FontWeight.Bold, fontSize = 11.sp)
+            }
+        }
+    }
+}
+
+@Composable
+private fun TranslationQueueCount(label: String, value: String, accent: Color, modifier: Modifier = Modifier) {
+    Column(
+        modifier.clip(RoundedCornerShape(9.dp)).background(VaultColors.surfaceRaised).padding(9.dp)
+    ) {
+        Text(value, color = accent, fontSize = 16.sp, fontWeight = FontWeight.Black)
+        Text(label, color = VaultColors.muted, fontSize = 9.sp, maxLines = 1)
+    }
+}
+
+@OptIn(ExperimentalMaterial3Api::class)
+@Composable
+private fun TranslationQueueReviewSheet(
+    context: Context,
+    snapshot: TranslationQueueSnapshot,
+    onDismiss: () -> Unit,
+    onRetryFailed: () -> Unit,
+    onQueueChanged: () -> Unit
+) {
+    var selected by remember { mutableStateOf<TranslationQueueEntry?>(null) }
+    ModalBottomSheet(
+        onDismissRequest = onDismiss,
+        containerColor = VaultColors.background,
+        contentColor = VaultColors.white,
+        dragHandle = { BottomSheetDefaults.DragHandle(color = VaultColors.muted) }
+    ) {
+        if (selected == null) {
+            Column(
+                modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+                    .verticalScroll(rememberScrollState())
+                    .padding(horizontal = 20.dp).padding(bottom = 28.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Text("คำแปลที่พร้อมตรวจ", color = VaultColors.white, fontSize = 19.sp, fontWeight = FontWeight.Black)
+                Text(
+                    "แก้ชื่อ ประเภท สี และข้อความการ์ดบนมือถือ แล้วบันทึกเป็นคำแปลฉบับตรวจแล้ว",
+                    color = VaultColors.muted, fontSize = 12.sp, lineHeight = 18.sp
+                )
+                val ready = snapshot.entries.filter { it.status == TranslationQueueStatus.READY }
+                if (ready.isEmpty()) {
+                    Text("ยังไม่มีคำแปลที่รอตรวจ", color = VaultColors.muted, modifier = Modifier.padding(vertical = 20.dp))
+                } else {
+                    ready.forEach { item ->
+                        Card(
+                            onClick = { selected = item },
+                            colors = CardDefaults.cardColors(containerColor = VaultColors.surface),
+                            border = BorderStroke(1.dp, VaultColors.border),
+                            shape = RoundedCornerShape(12.dp)
+                        ) {
+                            Row(Modifier.fillMaxWidth().padding(12.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Icon(Icons.Default.Style, contentDescription = null, tint = VaultColors.blue, modifier = Modifier.size(20.dp))
+                                Spacer(Modifier.width(10.dp))
+                                Column(Modifier.weight(1f)) {
+                                    Text("${item.cardNum}  ·  ${item.language.uppercase()}", color = VaultColors.gold, fontSize = 10.sp, fontWeight = FontWeight.Bold)
+                                    Text(item.cardName, color = VaultColors.white, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+                                    Text("แตะเพื่อตรวจและแก้คำแปล", color = VaultColors.muted, fontSize = 10.sp)
+                                }
+                                Icon(Icons.Default.ChevronRight, contentDescription = null, tint = VaultColors.muted)
+                            }
+                        }
+                    }
+                }
+                if (snapshot.failed > 0) {
+                    HorizontalDivider(color = VaultColors.border)
+                    Text("แปลไม่สำเร็จ ${snapshot.failed} รายการ", color = VaultColors.red, fontWeight = FontWeight.Bold)
+                    snapshot.entries.filter { it.status == TranslationQueueStatus.FAILED }.take(3).forEach { failed ->
+                        Text("${failed.cardNum} · ${failed.language.uppercase()} — ${failed.error}", color = VaultColors.muted, fontSize = 11.sp)
+                    }
+                    OutlinedButton(onClick = onRetryFailed, modifier = Modifier.fillMaxWidth()) {
+                        Text("ลองรายการที่ผิดพลาดอีกครั้ง")
+                    }
+                }
+            }
+        } else {
+            TranslationQueueEditor(
+                context = context,
+                entry = selected!!,
+                onBack = { selected = null },
+                onSaved = {
+                    selected = null
+                    onQueueChanged()
+                }
+            )
+        }
+    }
+}
+
+@Composable
+private fun TranslationQueueEditor(
+    context: Context,
+    entry: TranslationQueueEntry,
+    onBack: () -> Unit,
+    onSaved: () -> Unit
+) {
+    val scope = rememberCoroutineScope()
+    var name by remember(entry.id) { mutableStateOf("") }
+    var type by remember(entry.id) { mutableStateOf("") }
+    var color by remember(entry.id) { mutableStateOf("") }
+    var text by remember(entry.id) { mutableStateOf("") }
+    var saving by remember { mutableStateOf(false) }
+    var loading by remember(entry.id) { mutableStateOf(true) }
+    var saveError by remember(entry.id) { mutableStateOf("") }
+    var draftMessage by remember(entry.id) { mutableStateOf("") }
+
+    LaunchedEffect(entry.id) {
+        val values = withContext(Dispatchers.IO) {
+            val meta = OfflineTranslationStore.getDraft(context, entry.cardNum, "meta", entry.metaSource, entry.language)
+                ?: OfflineTranslationStore.get(context, entry.cardNum, "meta", entry.metaSource, entry.language)
+                ?: entry.metaSource
+            val body = if (entry.textSource.isBlank()) "" else OfflineTranslationStore.getDraft(
+                context, entry.cardNum, "text", entry.textSource, entry.language
+            ) ?: OfflineTranslationStore.get(context, entry.cardNum, "text", entry.textSource, entry.language)
+                ?: entry.textSource
+            meta.split("|||").map { it.trim() } to body
+        }
+        name = values.first.getOrElse(0) { "" }
+        type = values.first.getOrElse(1) { "" }
+        color = values.first.getOrElse(2) { "" }
+        text = values.second
+        loading = false
+    }
+
+    Column(
+        modifier = Modifier.fillMaxWidth().navigationBarsPadding()
+            .verticalScroll(rememberScrollState())
+            .padding(horizontal = 20.dp).padding(bottom = 28.dp),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Row(verticalAlignment = Alignment.CenterVertically) {
+            IconButton(onClick = onBack) { Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "ย้อนกลับ", tint = VaultColors.white) }
+            Column {
+                Text("${entry.cardNum} · ${entry.language.uppercase()}", color = VaultColors.gold, fontSize = 12.sp, fontWeight = FontWeight.Bold)
+                Text(entry.cardName, color = VaultColors.white, fontSize = 16.sp, fontWeight = FontWeight.Black)
+            }
+        }
+        Text("ตรวจชื่อการ์ดและคำแปลก่อนบันทึก", color = VaultColors.muted, fontSize = 12.sp)
+        if (loading) LinearProgressIndicator(Modifier.fillMaxWidth(), color = VaultColors.blue)
+        OutlinedTextField(name, { name = it; saveError = ""; draftMessage = "" }, label = { Text("ชื่อการ์ด") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !saving && !loading, colors = translationEditorFieldColors())
+        OutlinedTextField(type, { type = it; saveError = ""; draftMessage = "" }, label = { Text("ประเภท") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !saving && !loading, colors = translationEditorFieldColors())
+        OutlinedTextField(color, { color = it; saveError = ""; draftMessage = "" }, label = { Text("สี") }, modifier = Modifier.fillMaxWidth(), singleLine = true, enabled = !saving && !loading, colors = translationEditorFieldColors())
+        if (entry.textSource.isNotBlank()) {
+            OutlinedTextField(
+                value = text,
+                onValueChange = { text = it; saveError = ""; draftMessage = "" },
+                label = { Text("Card Text") },
+                modifier = Modifier.fillMaxWidth().heightIn(min = 140.dp, max = 280.dp),
+                enabled = !saving && !loading,
+                colors = translationEditorFieldColors()
+            )
+        }
+        OutlinedButton(
+            onClick = {
+                scope.launch {
+                    saving = true
+                    val meta = "$name ||| $type ||| $color"
+                    val saved = withContext(Dispatchers.IO) {
+                        OfflineTranslationStore.saveDraftCard(
+                            context = context,
+                            cardNum = entry.cardNum,
+                            language = entry.language,
+                            metaSource = entry.metaSource,
+                            metaResult = meta,
+                            textSource = entry.textSource,
+                            textResult = text
+                        )
+                    }
+                    draftMessage = if (saved) "บันทึกร่างแล้ว กลับมาแก้ต่อได้" else "บันทึกร่างไม่สำเร็จ โปรดลองอีกครั้ง"
+                    if (saved) saveError = ""
+                    saving = false
+                }
+            },
+            enabled = !saving && !loading && name.isNotBlank() && type.isNotBlank() && color.isNotBlank() &&
+                (entry.textSource.isBlank() || text.isNotBlank()),
+            modifier = Modifier.fillMaxWidth().height(48.dp)
+        ) {
+            Text("บันทึกร่างไว้ก่อน", fontWeight = FontWeight.Bold)
+        }
+        if (draftMessage.isNotBlank()) Text(draftMessage, color = Color(0xFF68D5A6), fontSize = 12.sp)
+        Button(
+            onClick = {
+                scope.launch {
+                    saving = true
+                    val meta = "$name ||| $type ||| $color"
+                    val (issues, saved) = withContext(Dispatchers.IO) {
+                        val found = OfflineTranslationStore.validateReviewedCard(
+                            entry.language, entry.metaSource, meta, entry.textSource, text
+                        )
+                        found to if (found.isEmpty()) OfflineTranslationStore.saveReviewedCard(
+                            context = context,
+                            cardNum = entry.cardNum,
+                            language = entry.language,
+                            metaSource = entry.metaSource,
+                            metaResult = meta,
+                            textSource = entry.textSource,
+                            textResult = text
+                        ) else false
+                    }
+                    if (issues.isNotEmpty()) {
+                        saveError = "ยังบันทึกฉบับตรวจแล้วไม่ได้:\n" +
+                            issues.distinctBy { it.field to it.message }
+                                .joinToString("\n") { "• ${it.field}: ${it.message}" }
+                    } else if (saved) {
+                        withContext(Dispatchers.IO) {
+                            TranslationQueueStore.setStatus(context, entry.id, TranslationQueueStatus.REVIEWED)
+                        }
+                        onSaved()
+                    } else {
+                        saveError = "บันทึกไม่สำเร็จ อาจเกิดจากพื้นที่จัดเก็บหรือไฟล์มีปัญหา ลองอีกครั้งได้"
+                    }
+                    saving = false
+                }
+            },
+            enabled = !saving && !loading && name.isNotBlank() && type.isNotBlank() && color.isNotBlank() &&
+                (entry.textSource.isBlank() || text.isNotBlank()),
+            modifier = Modifier.fillMaxWidth().height(48.dp),
+            colors = ButtonDefaults.buttonColors(containerColor = VaultColors.blue)
+        ) {
+            if (saving) CircularProgressIndicator(Modifier.size(18.dp), color = Color.White, strokeWidth = 2.dp)
+            else Text("บันทึกฉบับตรวจแล้ว", fontWeight = FontWeight.Black)
+        }
+        if (saveError.isNotBlank()) Text(saveError, color = VaultColors.red, fontSize = 12.sp, lineHeight = 18.sp)
+    }
+}
+
+@Composable
+private fun translationEditorFieldColors() = OutlinedTextFieldDefaults.colors(
+    focusedTextColor = VaultColors.white,
+    unfocusedTextColor = VaultColors.white,
+    disabledTextColor = VaultColors.muted,
+    cursorColor = VaultColors.gold,
+    focusedBorderColor = VaultColors.blue,
+    unfocusedBorderColor = VaultColors.border,
+    disabledBorderColor = VaultColors.border,
+    focusedLabelColor = VaultColors.blue,
+    unfocusedLabelColor = VaultColors.muted,
+    disabledLabelColor = VaultColors.muted
+)
 
 @Composable
 private fun VaultHeroBanner() {
@@ -1133,7 +1632,7 @@ private fun VaultSecurityNotice() {
             Spacer(Modifier.height(7.dp))
             Text(
                 "RESTORE REPLACES existing Collection, Decks and Wishlist. " +
-                        "Card images and translation cache are not included. " +
+                        "Reviewed translation corrections are included and merged; AI draft cache and card images are not included. " +
                         "JSON backups are not encrypted; keep your case file private.",
                 color = VaultColors.muted,
                 fontSize = 11.sp,

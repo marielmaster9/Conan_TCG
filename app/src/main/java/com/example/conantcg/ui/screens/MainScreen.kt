@@ -118,17 +118,12 @@ fun MainAppScreen(vm: CardViewModel) {
                             screen = AppScreen.HOME
                         }
                     )
-                    AppScreen.BACKUP_RESTORE -> BackupRestoreScreen(
-                        viewModel = vm,
-                        onBackClick = {
-                            screen = AppScreen.HOME
-                        }
-                    )
 
                 }
             }
         }
 
+        /* Disabled: hide the bottom card-data download notification.
         AnimatedVisibility(
             visible = vm.isLoading && vm.cardList.isNotEmpty(),
             enter = slideInVertically(initialOffsetY = { it }) + fadeIn(),
@@ -179,6 +174,7 @@ fun MainAppScreen(vm: CardViewModel) {
                 }
             }
         }
+        */
     }
 }
 
